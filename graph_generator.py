@@ -5,6 +5,7 @@ Graph generator utility for generating synthetic adjacency matrices of varying s
 from typing import Optional, Union, List
 import numpy as np
 from utils import validate_adjacency_matrix
+import math
 
 
 def generate_adjacency_matrix(
@@ -28,12 +29,78 @@ def generate_adjacency_matrix(
     rng = np.random.default_rng(seed)
     
     # Generate upper triangular matrix (excluding main diagonal)
-    triu = rng.random((num_vertices, num_vertices)) < density
-    np.fill_diagonal(triu, False)
-    triu = np.triu(triu, k=1).astype(int)
+    triu = (rng.random((num_vertices, num_vertices), dtype=np.float32) < density).astype(np.int8)
+    np.fill_diagonal(triu, 0)
+    triu = np.triu(triu, k=1)
     
     # Symmetric adjacency matrix
     adj_matrix = triu + triu.T
+    return adj_matrix
+
+
+def generate_multi_component_adjacency_matrix(
+    num_vertices: int,
+    num_components: Optional[int] = None,
+    intra_density: float = 0.6,
+    seed: Optional[int] = None
+) -> np.ndarray:
+    """
+    Generates a random adjacency matrix whose graph contains many small,
+    isolated connected components. Vertices are divided into ``num_components``
+    clusters; edges exist only *within* each cluster (with probability
+    ``intra_density``), so there are zero cross-cluster edges.
+
+    This distribution gives the parallel partition-and-merge algorithm its
+    best-case workload: each worker handles independent sub-problems, and the
+    merge phase requires almost no DSU unions across partition boundaries.
+
+    :param num_vertices: Total number of vertices (N >= 1)
+    :param num_components: Desired number of isolated components.  Defaults to
+        ``max(2, N // 10)`` so that component count grows with graph size.
+    :param intra_density: Edge probability *within* each cluster [0.0, 1.0]
+    :param seed: Random seed for reproducibility
+    :return: N x N symmetric binary adjacency matrix (dtype int8)
+    """
+    if num_vertices < 1:
+        raise ValueError(f"Number of vertices must be >= 1. Got {num_vertices}")
+    if not (0.0 <= intra_density <= 1.0):
+        raise ValueError(f"intra_density must be in [0.0, 1.0]. Got {intra_density}")
+
+    if num_components is None:
+        # Target ~N/10 components; at least 2, at most N
+        num_components = max(2, num_vertices // 10)
+    num_components = min(num_components, num_vertices)
+
+    rng = np.random.default_rng(seed)
+    adj_matrix = np.zeros((num_vertices, num_vertices), dtype=np.int8)
+
+    # Assign vertices to components as evenly as possible
+    # (numpy array_split handles unequal sizes gracefully)
+    indices = np.arange(num_vertices)
+    clusters = np.array_split(indices, num_components)
+
+    for cluster in clusters:
+        if len(cluster) < 2:
+            continue  # singleton — no edges possible
+        size = len(cluster)
+        # Build upper-triangular intra-cluster edges
+        triu = (rng.random((size, size), dtype=np.float32) < intra_density).astype(np.int8)
+        np.fill_diagonal(triu, 0)
+        triu = np.triu(triu, k=1)
+        block = triu + triu.T
+
+        # If the cluster turned out to be entirely disconnected (all zeros),
+        # force at least one spanning edge so the cluster stays as one component
+        if size >= 2 and block.sum() == 0:
+            # Connect cluster into a simple path
+            for k in range(size - 1):
+                block[k, k + 1] = 1
+                block[k + 1, k] = 1
+
+        # Write block into global matrix
+        ix = np.ix_(cluster, cluster)
+        adj_matrix[ix] = block
+
     return adj_matrix
 
 
